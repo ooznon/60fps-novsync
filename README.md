@@ -19,7 +19,28 @@ One DLL does two things:
    frame is on screen - exactly where the vblank wait used to block, so the
    cap costs no latency.
 
-## Build
+## Usage (ready-to-use build)
+
+A prebuilt `sv_novsync.dll` is committed in this repo — download it, no build
+needed.
+
+1. Copy `sv_novsync.dll` next to `spice64.exe` (your SOUND VOLTEX NABLA
+   folder).
+2. Launch the game with the DLL injected — add `-k sv_novsync.dll` to your
+   spice64 command line (spice2x "Inject DLL Hooks" setting).
+3. Play. Then check `sv_novsync.log` (written next to the DLL) — a good run
+   ends with:
+
+   ```
+   patched rva 0x005b20bb
+   60fps cap active
+   paced 300 frames in ~5000ms, presented ..., skipped ...
+   ```
+
+Result: fullscreen 60fps, no vsync latency, normal game speed. Works with or
+without spice2x's Valkyrie patch enabled. The log appends across runs.
+
+## Build (to rebuild from source)
 
 Requires [Zig](https://ziglang.org) (tested with 0.17.1):
 
