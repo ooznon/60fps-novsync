@@ -1,0 +1,5 @@
+sv_novsync.dll
+sv_novsync.lib
+sv_novsync.log
+__pycache__/
+*.pyc
