@@ -40,6 +40,17 @@ needed.
 Result: fullscreen 60fps, no vsync latency, normal game speed. Works with or
 without spice2x's Valkyrie patch enabled. The log appends across runs.
 
+### spice2x shows a patch error ("Valkyrie 60fps mod is bad patch")?
+
+Expected and harmless — ignore it, and **you do not need to turn that patch
+on** for this mod. What happens: spice2x's patch manager writes its own byte
+for the vsync branch, then this DLL overwrites the same byte with its own
+version, so the patch manager's later check sees a byte it didn't write and
+complains. The DLL does the whole job by itself — it finds and patches the
+branch whether the patcher's patch is on or off — so just leave things as
+they are and check `sv_novsync.log` instead; if it says `patched rva ...`,
+you're good.
+
 ## Build (to rebuild from source)
 
 Requires [Zig](https://ziglang.org) (tested with 0.17.1):
