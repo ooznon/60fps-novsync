@@ -1,11 +1,13 @@
 """End-to-end test for sv_novsync.dll.
 
 1. Rebuilds the mod from sv_novsync.c.
-2. Ports the mod's signature scan to Python and runs it over the real NABLA
-   soundvoltex.dll files: each must yield exactly one site whose bytes are
-   `74 07` - RVA 0x5A0E8B on KFC-2026071400, 0x59A1EB on KFC-2026080500,
-   0x5B20BB on KFC-2026102700.
-3. Builds a stand-in soundvoltex.dll carrying the same signature (log string +
+2. Ports the mod's signature scans to Python and runs them over the real NABLA
+   soundvoltex.dll files. Each must yield exactly one site:
+   - the vsync branch, bytes `74 07` - RVA 0x5A0E8B on KFC-2026071400,
+     0x59A1EB on KFC-2026080500, 0x5B20BB on KFC-2026102700;
+   - the two extra "Valkyrie Mode 60Hz" branches (patcher.573.moe): boot site
+     0x3F7ED8 and frametime site 0x5B29E0 on KFC-2026102700.
+3. Builds a stand-in soundvoltex.dll carrying the vsync signature (log string +
    branch + lea) that then creates a real D3D9Ex device and presents frames
    through swapchain 0's Present - the same path the game uses. Asserts the
    `74 07` becomes `EB 1F`, the log records `patched rva`, and the mod's
@@ -29,13 +31,17 @@ import pefile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 NEEDLE = b"Using D3DPRESENT_INTERVAL_IMMEDIATE"
+NEEDLE_KBT = b"kbt.dll\x00"
+# (path, vsync rva, valkyrie boot rva or None, valkyrie frametime rva or None)
 REAL_DLLS = [
     (r"D:\Ladder\KFC-2026071400 (1)\SOUND VOLTEX NABLA\modules\soundvoltex.dll",
-     0x5A0E8B),
+     0x5A0E8B, None, None),
     (r"D:\kfc\KFC-2026071400 to 2026080500\contents\modules\soundvoltex.dll",
-     0x59A1EB),
+     0x59A1EB, None, None),
     (r"C:\Users\ooz\Downloads\soundvoltex.dll",
-     0x5B20BB),
+     0x5B20BB, 0x3F7ED8, 0x5B29E0),
+    (r"D:\SOUND VOLTEX NABLA\modules\soundvoltex.dll",
+     0x5B20BB, 0x3F7ED8, 0x5B29E0),
 ]
 WANT_BEFORE = b"\x74\x07"
 WANT_AFTER = b"\xeb\x1f"
@@ -209,6 +215,65 @@ def find_site(path):
     return "ok", site
 
 
+def find_valk_boot(path):
+    """Port of find_valk_boot(): `test al,al / je / call` lea-anchored on the
+    first "kbt.dll" reference. Returns (status, rva of the 74 byte)."""
+    pe = pefile.PE(path, fast_load=True)
+    data = open(path, "rb").read()
+    secs = [(s.VirtualAddress,
+             data[s.PointerToRawData:s.PointerToRawData + s.SizeOfRawData])
+            for s in pe.sections]
+
+    kbt = None
+    for va, raw in secs:
+        i = raw.find(NEEDLE_KBT)
+        if i >= 0:
+            kbt = va + i
+            break
+    if kbt is None:
+        return "no-string", None
+
+    site, hits = None, 0
+    for va, raw in secs:
+        for j in range(len(raw) - 16):
+            if (raw[j:j + 3] != b"\x84\xc0\x74" or raw[j + 4] != 0xE8
+                    or raw[j + 9:j + 12] != b"\x48\x8d\x0d"):
+                continue
+            disp = struct.unpack("<i", raw[j + 12:j + 16])[0]
+            if va + j + 16 + disp != kbt:
+                continue
+            hits += 1
+            site = va + j + 2
+            if hits > 1:
+                return "multi", None
+    if site is None:
+        return "no-site", None
+    return "ok", site
+
+
+def find_valk_frame(path):
+    """Port of find_valk_frame(): `mov edi,60000 / test al,al / je / call /
+    mov ebx,120000`. Returns (status, rva of the 74 byte)."""
+    pe = pefile.PE(path, fast_load=True)
+    data = open(path, "rb").read()
+    secs = [(s.VirtualAddress,
+             data[s.PointerToRawData:s.PointerToRawData + s.SizeOfRawData])
+            for s in pe.sections]
+
+    pat = re.compile(rb"\xbf\x60\xea\x00\x00\x84\xc0\x74.\xe8...."
+                     rb"\xbb\xc0\xd4\x01\x00", re.S)
+    site, hits = None, 0
+    for va, raw in secs:
+        for m in pat.finditer(raw):
+            hits += 1
+            site = va + m.start() + 7
+            if hits > 1:
+                return "multi", None
+    if site is None:
+        return "no-site", None
+    return "ok", site
+
+
 def load_and_wait(mod_dll, target, expect):
     handle = ctypes.WinDLL(mod_dll)
     for _ in range(100):
@@ -218,12 +283,9 @@ def load_and_wait(mod_dll, target, expect):
     raise AssertionError("got %s, want %s" % (bytes(target).hex(), expect.hex()))
 
 
-def main():
-    zig = find_zig()
-    mod_dll = os.path.join(HERE, "sv_novsync.dll")
-    build(zig, mod_dll, os.path.join(HERE, "sv_novsync.c"))
-
-    for path, want in REAL_DLLS:
+def check_real(zig, mod_dll):
+    del zig, mod_dll
+    for path, want, want_boot, want_frame in REAL_DLLS:
         if not os.path.isfile(path):
             print("SKIP: not present:", path)
             continue
@@ -233,6 +295,29 @@ def main():
         assert got == WANT_BEFORE, "bytes at 0x%x: %s" % (rva, got.hex())
         print("OK: scan finds one site at rva 0x%x (%s)"
               % (rva, os.path.basename(os.path.dirname(path))))
+
+        for name, fn, want_rva in (("boot", find_valk_boot, want_boot),
+                                   ("frametime", find_valk_frame, want_frame)):
+            st, vrva = fn(path)
+            if want_rva is None:
+                # build not verified against the patcher json; only warn
+                print("  valkyrie %s: %s (rva %s)"
+                      % (name, st, hex(vrva) if vrva else "-"))
+                continue
+            assert st == "ok" and vrva == want_rva, \
+                "%s valkyrie %s -> %s 0x%x (want 0x%x)" \
+                % (path, name, st, vrva or 0, want_rva)
+            byte = pefile.PE(path, fast_load=True).get_data(vrva, 1)
+            assert byte == b"\x74", "valkyrie %s byte: %s" % (name, byte.hex())
+            print("OK: valkyrie %s site at rva 0x%x" % (name, vrva))
+
+
+def main():
+    zig = find_zig()
+    mod_dll = os.path.join(HERE, "sv_novsync.dll")
+    build(zig, mod_dll, os.path.join(HERE, "sv_novsync.c"))
+
+    check_real(zig, mod_dll)
 
     tmp = tempfile.mkdtemp(prefix="sv_novsync_")
     log = os.path.join(HERE, "sv_novsync.log")
@@ -265,10 +350,11 @@ def main():
         print("OK: 74 07 -> eb 1f at rva 0x%x (stand-in)" % fake_rva)
 
         with open(log) as f:
-            last = f.read().strip().splitlines()[-1]
-        assert last.startswith("patched rva 0x"), last
-        assert int(last.split()[-1], 16) == fake_rva, last
-        print("OK: %s" % last)
+            lines = f.read().strip().splitlines()
+        prva = [l for l in lines if l.startswith("patched rva 0x")]
+        assert prva, "no 'patched rva' line in %r" % lines
+        assert int(prva[-1].split()[-1], 16) == fake_rva, prva[-1]
+        print("OK: %s" % prva[-1])
 
         # Frame cap: start the stand-in's render loop (its device creation
         # then exercises the mod's whole hook chain) and measure the rate.
@@ -293,7 +379,7 @@ def main():
         print("OK: present rate %.1f fps (capped)" % rate)
 
         for _ in range(120):
-            m = re.search(r"paced \d+ frames in (\d+ms)",
+            m = re.search(r"paced \d+ frames in (\d+)ms",
                           open(log).read())
             if m:
                 break

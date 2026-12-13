@@ -3,7 +3,7 @@
 Fullscreen **60fps with no vsync latency** for SOUND VOLTEX NABLA
 (`soundvoltex.dll`, KFC builds), injected into spice2x with `-k`.
 
-One DLL does two things:
+One DLL does three things:
 
 1. **Removes the vsync frame of latency.** NABLA builds its present
    parameters with `D3DPRESENT_INTERVAL_ONE`, so fullscreen 60fps on a 60Hz
@@ -18,6 +18,13 @@ One DLL does two things:
    spice keeps working) and sleeps to the next 1/60s deadline *after* the
    frame is on screen - exactly where the vblank wait used to block, so the
    cap costs no latency.
+3. **Replaces the patcher's "Valkyrie Mode 60Hz" patch.** That
+   patcher.573.moe memory patch flips three branches (boot code, main-display
+   framerate check, InitD3D frame time) so the game runs at 60Hz. One of them
+   is the same vsync branch step 1 rewrites; the other two are found by
+   signature (`kbt.dll` boot reference, `60000/120000` frame-time pair) and
+   flipped `74` -> `75` by this DLL, so the patch option can stay off. The
+   log ends the setup with `Valkyrie Mode 60Hz active`.
 
 ## Usage (ready-to-use build)
 
@@ -33,12 +40,24 @@ needed.
 
    ```
    patched rva 0x005b20bb
+   valkyrie boot site rva 0x003f7ed8: 74->75
+   valkyrie frametime site rva 0x005b29e0: 74->75
+   Valkyrie Mode 60Hz active
    60fps cap active
    paced 300 frames in ~5000ms, presented ..., skipped ...
    ```
 
-Result: fullscreen 60fps, no vsync latency, normal game speed. Works with or
-without spice2x's Valkyrie patch enabled. The log appends across runs.
+Result: fullscreen 60fps, no vsync latency, normal game speed — with the
+patcher's Valkyrie and FPS patches left alone. The log appends across runs.
+
+### Turn off the patcher's "Valkyrie Mode 60Hz" option
+
+You no longer need it: this DLL performs the same three branch flips itself,
+so disabling the option in the patcher gives the same result as turning it
+on. If you leave the option enabled anyway, nothing breaks — the DLL notices
+the branches are already flipped (`already 75` in the log) — but spice2x will
+keep printing its "Valkyrie 60fps mod is bad patch" warning for the shared
+vsync byte, which the DLL overwrites with its own version.
 
 ### spice2x shows a patch error ("Valkyrie 60fps mod is bad patch")?
 
@@ -66,10 +85,10 @@ python test.py
 ```
 
 Needs `pefile` (`pip install pefile`) and Zig. It rebuilds the mod, scans the
-real NABLA `soundvoltex.dll` files for the signature (skipped if not present
-on this machine), then loads the mod against a stand-in game DLL that creates
-a real D3D9Ex device and presents through swapchain 0 - asserting the byte
-patch lands and the cap holds ~60fps (`paced 300 frames in ~5000ms`).
+real NABLA `soundvoltex.dll` files for the three signatures (skipped if not
+present on this machine), then loads the mod against a stand-in game DLL that
+creates a real D3D9Ex device and presents through swapchain 0 - asserting the
+byte patch lands and the cap holds ~60fps (`paced 300 frames in ~5000ms`).
 
 ## Use
 
@@ -85,24 +104,34 @@ Check `sv_novsync.log` (written next to the DLL):
 | line | meaning |
 |------|---------|
 | `patched rva 0x...` | vsync branch found and rewritten |
+| `valkyrie boot site rva 0x...: 74->75` | patcher's Valkyrie boot flip, done by the DLL |
+| `valkyrie frametime site rva 0x...: 74->75` | patcher's Valkyrie frame-time flip, done by the DLL |
+| `... : already 75` | that branch was already flipped (patch option still on) - harmless |
+| `Valkyrie Mode 60Hz active` | both Valkyrie flips are in place |
 | `60fps cap active` | Present hook engaged |
 | `paced 300 frames in ~5000ms, presented N, skipped M` | locked 60.0 fps (one line every 300 frames) |
 | `patch site not found` / `log string missing` | game update moved the code - re-derive the signature |
 
 ## Game updates
 
-The patch site is found by code pattern, not fixed address, so the same DLL
+The patch sites are found by code pattern, not fixed address, so the same DLL
 usually keeps working across game versions (verified on KFC-2026071400,
-KFC-2026080500, KFC-2026102700). If the log says the site was not found, the
-signature in `find_site()` needs updating for the new build - nothing is
-patched in that case, the game just runs unmodified.
+KFC-2026080500, KFC-2026102700). If the log says a site was not found, the
+signature in `find_site()` / `find_valk_boot()` / `find_valk_frame()` needs
+updating for the new build - nothing is patched in that case, the game just
+runs unmodified.
 
 ## Notes
 
 - Works with or without spice2x's `Valkyrie 60fps mod` patch: the DLL
   overwrites the same byte and accepts either starting state (`74` or `75`).
-  The patcher's version of this patch removes vsync *without* replacing the
-  pacing, which is why it alone gives the 800fps runaway.
 - The cap is a fixed 60 (`FPS_CAP` in `sv_novsync.c`). NABLA's logic is
   per-frame, so a higher cap would run the game logic fast - 60 is the
   correct rate for this game.
+- The patcher's "Game FPS Target" patch (60/120) is separate and untouched;
+  the DLL only removes vsync, adds the 60 cap, and does the Valkyrie flips.
+- Valkyrie flip signatures are anchored on stable landmarks (the `kbt.dll`
+  boot reference, the `60000/120000` frame-time constants), so like the vsync
+  site they should survive game updates. Each flip is validated in the loaded
+  image: only a real `74` is rewritten, `75` counts as already done, and
+  anything else is logged and left alone.

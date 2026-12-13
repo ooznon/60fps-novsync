@@ -8,7 +8,7 @@
  * frames in software ("[Warning] Use Software V-Sync -> %.2f fps",
  * UsePrimaryDisplayRefreshRateFlg=0) and so has no such latency.
  *
- * This DLL does what konasute does, in two steps:
+ * This DLL does what konasute does, in three steps:
  *  1. signature-scan rewrite of the `je` that skips the immediate-present path
  *     into an unconditional `jmp` (see find_site);
  *  2. a frame cap: with vsync gone nothing paces the game's per-frame logic
@@ -17,7 +17,14 @@
  *     with, spice2x logs it as "WrappedIDirect3DSwapChain9::Present" - and
  *     sleeps to the next 1/60s deadline *after* the frame is on screen. The
  *     sleep sits exactly where the vblank wait used to block, so the cap
- *     costs no latency: input-to-display is just render time.
+ *     costs no latency: input-to-display is just render time;
+ *  3. the two extra branch flips of patcher.573.moe's "Valkyrie Mode 60Hz"
+ *     memory patch (its third flip is the vsync site of step 1, already
+ *     covered): one in dll_entry_init's boot code, one in InitD3D's frame
+ *     time (see find_valk_boot / find_valk_frame). Doing them here lets the
+ *     patcher option stay off - which also keeps spice2x's "bad patch"
+ *     complaint away - and the log ends the setup with
+ *     "Valkyrie Mode 60Hz active".
  *
  * The site is found by signature, not by address: the `74 rr / 83 7C 24 dd ii /
  * 75 rr` branch whose jne-target block holds a RIP-relative lea of the
@@ -50,6 +57,7 @@
 #define NEEDLE   "Using D3DPRESENT_INTERVAL_IMMEDIATE"
 #define NEEDLE_N (sizeof(NEEDLE) - 1)
 #define BLOCK    0x40 /* how far past the jne target we look for the lea */
+#define STR_KBT  "kbt.dll" /* boot code loads it right after patch site 1 */
 
 #define FPS_CAP        60
 #define CAP_FRAMES     300 /* paced frames between rate log lines */
@@ -136,6 +144,84 @@ static int find_site(BYTE *mod, IMAGE_NT_HEADERS *nt, SIZE_T *rva_out)
     return ST_OK;
 }
 
+/* Valkyrie patch site 1: dll_entry_init's `test al,al / je rel8 / call rel32`
+ * in front of the first lea of STR_KBT. Inverting it (74 -> 75) is the boot
+ * half of patcher.573.moe's "Valkyrie Mode 60Hz" memory patch. */
+static int find_valk_boot(BYTE *mod, IMAGE_NT_HEADERS *nt, SIZE_T *rva_out)
+{
+    IMAGE_SECTION_HEADER *sec = IMAGE_FIRST_SECTION(nt);
+    DWORD ns = nt->FileHeader.NumberOfSections;
+    BYTE *site = NULL;
+    SIZE_T kbt = 0, j;
+    DWORD i;
+    int hits = 0;
+
+    for (i = 0; i < ns && !kbt; i++) {
+        BYTE *s;
+        SIZE_T n;
+        sec_range(mod, nt, i, &s, &n);
+        for (j = 0; j + sizeof(STR_KBT) <= n; j++)
+            if (!memcmp(s + j, STR_KBT, sizeof(STR_KBT))) {
+                kbt = (SIZE_T)(s + j - mod);
+                break;
+            }
+    }
+    if (!kbt) return ST_NOSTR;
+
+    /* 84 c0  74 rr  e8 rel32  48 8d 0d rel32 -> the kbt.dll string */
+    for (i = 0; i < ns; i++) {
+        BYTE *s;
+        SIZE_T n;
+        sec_range(mod, nt, i, &s, &n);
+        for (j = 0; j + 16 <= n; j++) {
+            if (s[j] != 0x84 || s[j + 1] != 0xC0 || s[j + 2] != 0x74 ||
+                s[j + 4] != 0xE8 || s[j + 9] != 0x48 || s[j + 10] != 0x8D ||
+                s[j + 11] != 0x0D)
+                continue;
+            if ((SIZE_T)(s + j + 16 + rel32(s + j + 12)) != kbt)
+                continue;
+            if (++hits > 1) return ST_MULTI;
+            site = s + j + 2; /* the 74 */
+        }
+    }
+    if (!site) return ST_NOSITE;
+    *rva_out = (SIZE_T)(site - mod);
+    return ST_OK;
+}
+
+/* Valkyrie patch site 3: InitD3D's frame-time choice, `mov edi,60000 /
+ * test al,al / je rel8 / call rel32 / mov ebx,120000`. Inverting the je
+ * (74 -> 75) lets the 60Hz frame time win on Valkyrie (120Hz) hardware. */
+static int find_valk_frame(BYTE *mod, IMAGE_NT_HEADERS *nt, SIZE_T *rva_out)
+{
+    IMAGE_SECTION_HEADER *sec = IMAGE_FIRST_SECTION(nt);
+    DWORD ns = nt->FileHeader.NumberOfSections;
+    BYTE *site = NULL;
+    SIZE_T j;
+    DWORD i;
+    int hits = 0;
+
+    for (i = 0; i < ns; i++) {
+        BYTE *s;
+        SIZE_T n;
+        sec_range(mod, nt, i, &s, &n);
+        for (j = 0; j + 19 <= n; j++) {
+            if (s[j] != 0xBF || s[j + 1] != 0x60 || s[j + 2] != 0xEA ||
+                s[j + 3] || s[j + 4] ||                 /* mov edi,60000 */
+                s[j + 5] != 0x84 || s[j + 6] != 0xC0 || /* test al,al */
+                s[j + 7] != 0x74 || s[j + 9] != 0xE8 || /* je, call */
+                s[j + 14] != 0xBB || s[j + 15] != 0xC0 ||
+                s[j + 16] != 0xD4 || s[j + 17] != 0x01 || s[j + 18])
+                continue;                               /* mov ebx,120000 */
+            if (++hits > 1) return ST_MULTI;
+            site = s + j + 7; /* the 74 */
+        }
+    }
+    if (!site) return ST_NOSITE;
+    *rva_out = (SIZE_T)(site - mod);
+    return ST_OK;
+}
+
 static const char *why(int st)
 {
     switch (st) {
@@ -179,8 +265,8 @@ static void log_line(const char *msg)
     size_t i;
 
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                           GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                           (LPCWSTR)(void *)log_line, &self))
+                            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            (LPCWSTR)(void *)log_line, &self))
         return;
     n = GetModuleFileNameW(self, path, MAX_PATH);
     if (!n || n >= MAX_PATH) return;
@@ -198,9 +284,12 @@ static void log_line(const char *msg)
     CloseHandle(f);
 }
 
-/* Scan the game's file on disk, mapped as an image (same layout the loader
- * uses), because the loaded copy may already have been rewritten by spice2x. */
-static int find_site_in_file(BYTE *mod, SIZE_T *rva_out)
+/* Map the game's file on disk as an image (same layout the loader uses) and
+ * run `fn` over it; the loaded copy may already have been rewritten by
+ * spice2x, the pristine file is what the signatures match. Returns the site's
+ * RVA so it can be applied to the loaded module. */
+static int scan_file(BYTE *mod, int (*fn)(BYTE *, IMAGE_NT_HEADERS *, SIZE_T *),
+                     SIZE_T *rva_out)
 {
     WCHAR path[MAX_PATH];
     IMAGE_NT_HEADERS *nt;
@@ -223,7 +312,7 @@ static int find_site_in_file(BYTE *mod, SIZE_T *rva_out)
                 if (view) {
                     nt = (IMAGE_NT_HEADERS *)(view +
                           ((IMAGE_DOS_HEADER *)view)->e_lfanew);
-                    st = find_site(view, nt, rva_out);
+                    st = fn(view, nt, rva_out);
                 }
             }
         }
@@ -429,6 +518,39 @@ static int iat_hook_create9(BYTE *mod, IMAGE_NT_HEADERS *nt)
     return 0;
 }
 
+/* Invert one of the Valkyrie patch's conditional jumps in the loaded image
+ * (74 -> 75), or report that the patcher option had already done it (75). */
+static void flip_valk_site(BYTE *mod, SIZE_T rva, const char *what)
+{
+    BYTE *site = mod + rva, op;
+    DWORD old;
+    char msg[64], *d;
+
+    op = site[0];
+    if (op != 0x74 && op != 0x75) {
+        d = append_str(msg, what);
+        d = append_str(d, " site: ");
+        hexstr(d, site, 2);
+        log_line(msg);
+        return;
+    }
+    d = append_str(msg, what);
+    d = append_str(d, " site rva ");
+    put_hex(d, (unsigned)rva);
+    d = msg + lstrlenA(msg);
+    if (op == 0x74 &&
+        VirtualProtect(site, 1, PAGE_EXECUTE_READWRITE, &old)) {
+        site[0] = 0x75; /* the inverse branch: 60Hz path on 120Hz Valkyrie */
+        FlushInstructionCache(GetCurrentProcess(), site, 1);
+        VirtualProtect(site, 1, old, &old);
+        d = append_str(d, ": 74->75");
+    } else {
+        d = append_str(d, op == 0x74 ? ": VirtualProtect failed"
+                                     : ": already 75");
+    }
+    log_line(msg);
+}
+
 static DWORD WINAPI patch_thread(void *unused)
 {
     HMODULE mod = NULL;
@@ -436,9 +558,9 @@ static DWORD WINAPI patch_thread(void *unused)
     BYTE *site;
     DWORD old, i;
     SIZE_T rva = 0;
-    int st, ok;
+    int st, ok, valk;
     BYTE op;
-    char msg[48];
+    char msg[96];
 
     (void)unused;
     /* The game module may already be loaded (late -k) or not yet (early -k). */
@@ -451,7 +573,7 @@ static DWORD WINAPI patch_thread(void *unused)
         return 0;
     }
 
-    st = find_site_in_file((BYTE *)mod, &rva);
+    st = scan_file((BYTE *)mod, find_site, &rva);
     if (st != ST_OK) {
         log_line(why(st));
         return 0;
@@ -492,6 +614,31 @@ static DWORD WINAPI patch_thread(void *unused)
     lstrcpyA(msg, "patched rva ");
     put_hex(msg + 12, (unsigned)rva);
     log_line(msg);
+
+    /* The patcher's "Valkyrie Mode 60Hz" flips two more branches besides the
+     * vsync site above; do them here so that patch option can stay off (which
+     * also keeps spice2x's "bad patch" check quiet about the shared site). */
+    valk = 0;
+    st = scan_file((BYTE *)mod, find_valk_boot, &rva);
+    if (st == ST_OK) {
+        flip_valk_site((BYTE *)mod, rva, "valkyrie boot");
+        valk++;
+    } else {
+        lstrcpyA(msg, "valkyrie boot: ");
+        lstrcatA(msg, why(st));
+        log_line(msg);
+    }
+    st = scan_file((BYTE *)mod, find_valk_frame, &rva);
+    if (st == ST_OK) {
+        flip_valk_site((BYTE *)mod, rva, "valkyrie frametime");
+        valk++;
+    } else {
+        lstrcpyA(msg, "valkyrie frametime: ");
+        lstrcatA(msg, why(st));
+        log_line(msg);
+    }
+    if (valk == 2)
+        log_line("Valkyrie Mode 60Hz active");
 
     /* Frame cap, installed now: the game takes seconds to create its device,
      * so the Present hook will be in place from the very first frame. */
